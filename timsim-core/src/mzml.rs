@@ -17,7 +17,7 @@ use mzdata::meta::DissociationMethodTerm;
 use mzdata::prelude::*;
 use mzdata::spectrum::bindata::{ArrayType, BinaryDataArrayType, DataArray};
 use mzdata::spectrum::{
-    Activation, BinaryArrayMap, IsolationWindow, Precursor, RawSpectrum, ScanEvent,
+    Activation, BinaryArrayMap, IsolationWindow, IsolationWindowState, Precursor, RawSpectrum, ScanEvent,
     ScanPolarity, SelectedIon, SignalContinuity, SpectrumDescription,
 };
 
@@ -116,12 +116,14 @@ fn write_one_scan<W: io::Write>(
         let mut prec = Precursor::default();
         // mzdata stores isolation bounds as ABSOLUTE m/z (its writer converts to mzML
         // lower/upper OFFSETS); pass absolute lower/upper.
-        prec.isolation_window = IsolationWindow {
-            target: iso.center_mz as f32,
-            lower_bound: iso.lower_mz as f32,
-            upper_bound: iso.upper_mz as f32,
-            ..Default::default()
-        };
+        // `Complete`: target and both bounds are known (mzdata >= 0.69 keeps the window's unit and params
+        // private, so it is built through `new`).
+        prec.isolation_window = IsolationWindow::new(
+            iso.center_mz as f32,
+            iso.lower_mz as f32,
+            iso.upper_mz as f32,
+            IsolationWindowState::Complete,
+        );
         let mut ion = SelectedIon::default();
         ion.mz = iso.center_mz;
         prec.ions.push(ion);
@@ -314,6 +316,35 @@ mod tests {
         assert!((prec.isolation_window.target - 500.0).abs() < 1e-3, "isolation target");
         assert!((prec.isolation_window.lower_bound - 495.0).abs() < 1e-3);
         assert_eq!(ms2.peaks().len(), 3, "MS2 peak count");
+    }
+
+    /// Indexed mzML: `<fileChecksum>` must be the SHA-1 of the file up to and including the opening
+    /// `<fileChecksum>` tag (mzML 1.1 indexed schema). mzdata < 0.67.3 wrote a wrong value (an
+    /// MD5-length digest), which validators and provenance hashes reject. The isolation window must keep
+    /// its target and symmetric offsets.
+    #[test]
+    fn indexed_checksum_and_isolation_offsets() {
+        use sha1::{Digest, Sha1};
+        let scans = vec![MzMlScan {
+            ms_level: 2,
+            retention_time_s: 30.0,
+            mz: vec![150.1, 250.2],
+            intensity: vec![10.0, 20.0],
+            isolation: Some(MzMlIsolation { center_mz: 500.0, lower_mz: 495.0, upper_mz: 505.0, collision_energy: 27.0 }),
+        }];
+        let out = std::env::temp_dir().join(format!("timsim_mzml_checksum_{}.mzML", std::process::id()));
+        write_scans_mzml(&scans, &out).expect("write mzML");
+        let bytes = std::fs::read(&out).unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        let tag = "<fileChecksum>";
+        let at = text.find(tag).expect("indexed mzML carries a fileChecksum") + tag.len();
+        let stored = &text[at..at + text[at..].find('<').unwrap()];
+        let want = format!("{:x}", Sha1::digest(&bytes[..at]));
+        assert_eq!(stored, want, "fileChecksum must be the SHA-1 of the preceding bytes");
+        assert!(text.contains(r#"name="isolation window target m/z" value="500""#), "target");
+        assert!(text.contains(r#"name="isolation window lower offset" value="5""#), "lower offset");
+        assert!(text.contains(r#"name="isolation window upper offset" value="5""#), "upper offset");
+        let _ = std::fs::remove_file(&out);
     }
 
     // Gated: set TIMSIM_DIA_DB to a no-IM DIA synthetic_data.db (e.g. an Orbitrap/SCIEX

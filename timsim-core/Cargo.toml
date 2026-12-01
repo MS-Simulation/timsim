@@ -1,8 +1,8 @@
 [package]
 name = "timsim-core"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
-rust-version = "1.84"
+rust-version = "1.85"
 license = "MIT"
 description = "The timsim v2 simulation engine: feature-space assembly, projection, and streaming frame render for timsTOF/Thermo/mzML. Extracted from ms-io::sim (R4)."
 repository = "https://github.com/MS-Simulation/timsim"
@@ -26,7 +26,7 @@ rand = "0.8.5"
 # Thermo .raw writer (public repo); only built with the `thermo` feature.
 thermorawfile = { version = "0.1.0", optional = true }
 # Open mzML writer (mzdata); only built with the `mzml` feature — the vendor-neutral render output.
-mzdata = { version = "0.63", optional = true }
+mzdata = { version = "0.69", optional = true }
 
 [features]
 # Off by default: enable the Thermo .raw writer/rewindow path, or the open mzML writer. Mirror of the
@@ -44,3 +44,6 @@ required-features = ["thermo"]
 
 [package.metadata.docs.rs]
 features = ["thermo", "mzml"]
+
+[dev-dependencies]
+sha1 = "0.10"

@@ -2,7 +2,8 @@
 
 The Rust core of the **timsim v2** proteomics simulator: four crates that go from a FASTA to a
 rendered DIA/DDA run, with a typed column contract in between. Published on crates.io, MIT-licensed,
-`rust-version = 1.84`.
+`rust-version = 1.84`
+(timsim-core: 1.85, because the mzdata release that writes valid indexed-mzML checksums needs edition 2024).
 
 The orchestration (the necroflow DAG), the CLI binaries, and the deep predictors live in their own
 repositories — this workspace is the library layer they all build on.
