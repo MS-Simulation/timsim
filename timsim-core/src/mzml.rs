@@ -13,6 +13,11 @@ use std::io;
 use std::path::Path;
 
 use mzdata::io::MzMLWriter;
+use mzdata::meta::{
+    custom_software_name, Component, ComponentType, DataProcessing, InstrumentConfiguration, ProcessingMethod,
+    Software, SourceFile,
+};
+use mzdata::params::{ControlledVocabulary, Param};
 use mzdata::meta::DissociationMethodTerm;
 use mzdata::prelude::*;
 use mzdata::spectrum::bindata::{ArrayType, BinaryDataArrayType, DataArray};
@@ -57,12 +62,91 @@ fn f32_le_bytes(v: &[f32]) -> Vec<u8> {
     b
 }
 
+/// The `<run id>` of every file this writer produces (an `xs:ID`, so it must start with a letter).
+pub const RUN_ID: &str = "timsim_simulated_run";
+const SOFTWARE_ID: &str = "timsim";
+const DATA_PROCESSING_ID: &str = "timsim_render";
+
+/// Fill the file-level metadata the mzML 1.1 schema requires, honestly describing a SIMULATED run:
+/// the software is timsim (MS:1000799 "custom unreleased software tool" + this crate's version), the
+/// single instrument configuration is a generic "instrument model" marked simulated, the one data
+/// processing step is timsim's render, and the source file is the simulation itself (there is no
+/// vendor raw file). Spectrum ids are `scan=N`, i.e. "scan number only nativeID format".
+/// Without this, mzdata writes empty lists and dangling references, which fail XSD validation.
+pub fn init_mzml_metadata<W: std::io::Write>(writer: &mut MzMLWriter<W>, n_spectra: u64, any_ms1: bool, any_msn: bool) {
+    let ms = ControlledVocabulary::MS;
+    let version = env!("CARGO_PKG_VERSION").to_string();
+
+    let software = Software::new(SOFTWARE_ID.to_string(), version, vec![custom_software_name("timsim")]);
+    writer.softwares_mut().push(software);
+
+    let mut ic = InstrumentConfiguration::default();
+    ic.id = 0; // written as "IC1", the reference every <scan> already carries
+    ic.params.push(ms.param(1000031, "instrument model"));
+    ic.params.push(Param::new_key_value("simulated data", "timsim"));
+    ic.software_reference = SOFTWARE_ID.to_string();
+    // A componentList is optional, but mzdata always writes one, and when present the schema requires
+    // a source, an analyzer and a detector. The simulation does not model specific hardware, so each
+    // is the generic PSI-MS parent term (ionization type / mass analyzer type / detector type) rather
+    // than a claim about a real instrument.
+    for (order, kind, acc, name) in [
+        (1u8, ComponentType::IonSource, 1000008u32, "ionization type"),
+        (2, ComponentType::Analyzer, 1000443, "mass analyzer type"),
+        (3, ComponentType::Detector, 1000026, "detector type"),
+    ] {
+        let mut c = Component::default();
+        c.component_type = kind;
+        c.order = order;
+        c.params.push(ms.param(acc, name));
+        ic.components.push(c);
+    }
+    writer.instrument_configurations_mut().insert(0, ic);
+
+    let mut method = ProcessingMethod::default();
+    method.order = 0;
+    method.software_reference = SOFTWARE_ID.to_string();
+    method.params.push(ms.param(1000544, "Conversion to mzML"));
+    let mut dp = DataProcessing::default();
+    dp.id = DATA_PROCESSING_ID.to_string();
+    dp.methods.push(method);
+    writer.data_processings_mut().push(dp);
+
+    let fd = writer.file_description_mut();
+    if any_ms1 {
+        fd.contents.push(ms.param(1000579, "MS1 spectrum"));
+    }
+    if any_msn {
+        fd.contents.push(ms.param(1000580, "MSn spectrum"));
+    }
+    let mut sf = SourceFile::default();
+    sf.id = "timsim_simulation".to_string();
+    sf.name = "timsim simulation".to_string();
+    sf.location = "file:///".to_string();
+    sf.file_format = Some(ms.param(1000584, "mzML format"));
+    sf.id_format = Some(ms.param(1000776, "scan number only nativeID format"));
+    fd.source_files.push(sf);
+
+    if let Some(run) = writer.run_description_mut() {
+        run.id = Some(RUN_ID.to_string());
+        run.default_instrument_id = Some(0);
+        run.default_data_processing_id = Some(DATA_PROCESSING_ID.to_string());
+        run.default_source_file_id = Some("timsim_simulation".to_string());
+    }
+    writer.set_spectrum_count(n_spectra);
+}
+
 /// Write a stream of scans to `out_path` as mzML. Scans are written in order;
 /// returns the number written. Spectra are centroid peak lists; MS2 spectra carry
 /// their isolation window (target + lower/upper bound) and collision energy.
 pub fn write_scans_mzml(scans: &[MzMlScan], out_path: &Path) -> io::Result<usize> {
     let file = File::create(out_path)?;
     let mut writer = MzMLWriter::new(file);
+    init_mzml_metadata(
+        &mut writer,
+        scans.len() as u64,
+        scans.iter().any(|s| s.ms_level == 1),
+        scans.iter().any(|s| s.ms_level > 1),
+    );
     for (i, s) in scans.iter().enumerate() {
         write_one_scan(&mut writer, i, s)?;
     }
@@ -227,6 +311,9 @@ pub fn render_db_to_mzml(
     // one scan, not the whole run (a 28k-frame run is a ~1.5 GB mzML).
     let file = std::fs::File::create(out_path).map_err(|e| format!("create {out_path:?}: {e}"))?;
     let mut writer = MzMLWriter::new(file);
+    let has_ms1 = frame_ids.iter().any(|f| prec_set.contains(f));
+    let has_msn = frame_ids.iter().any(|f| !prec_set.contains(f));
+    init_mzml_metadata(&mut writer, frame_ids.len() as u64, has_ms1, has_msn);
     let (mut ms1, mut ms2, mut ms2_nonempty, mut total) = (0usize, 0usize, 0usize, 0usize);
     for frame_id in frame_ids {
         let desc = if prec_set.contains(&frame_id) {
@@ -345,6 +432,44 @@ mod tests {
         assert!(text.contains(r#"name="isolation window lower offset" value="5""#), "lower offset");
         assert!(text.contains(r#"name="isolation window upper offset" value="5""#), "upper offset");
         let _ = std::fs::remove_file(&out);
+    }
+
+    /// The file-level metadata the mzML schema requires is present and consistent: one software, one
+    /// instrument configuration matching every scan's `instrumentConfigurationRef="IC1"`, a data
+    /// processing that the spectrum list defaults to, a source file, a valid run id, and the true count.
+    #[test]
+    fn schema_required_metadata_is_written() {
+        let scans = vec![
+            MzMlScan { ms_level: 1, retention_time_s: 1.0, mz: vec![400.0], intensity: vec![1.0], isolation: None },
+            MzMlScan {
+                ms_level: 2,
+                retention_time_s: 2.0,
+                mz: vec![200.0],
+                intensity: vec![2.0],
+                isolation: Some(MzMlIsolation { center_mz: 500.0, lower_mz: 495.0, upper_mz: 505.0, collision_energy: 27.0 }),
+            },
+        ];
+        let out = std::env::temp_dir().join(format!("timsim_mzml_meta_{}.mzML", std::process::id()));
+        write_scans_mzml(&scans, &out).expect("write mzML");
+        let text = std::fs::read_to_string(&out).unwrap();
+        let _ = std::fs::remove_file(&out);
+        for needle in [
+            r#"<softwareList count="1">"#,
+            r#"<software id="timsim""#,
+            r#"<instrumentConfiguration id="IC1""#,
+            r#"<componentList count="3">"#,
+            r#"<dataProcessing id="timsim_render">"#,
+            r#"<sourceFile id="timsim_simulation""#,
+            // The run id itself needs mzdata's fix (MS-Simulation/mzdata fix/empty-precursor-list); crates.io
+            // mzdata 0.69 still writes id="1". The references are ours and must be there either way.
+            r#"defaultInstrumentConfigurationRef="IC1" defaultSourceFileRef="timsim_simulation""#,
+            r#"<spectrumList count="2" defaultDataProcessingRef="timsim_render">"#,
+            r#"name="MS1 spectrum""#,
+            r#"name="MSn spectrum""#,
+        ] {
+            let at = text.find("<run").unwrap_or(0);
+            assert!(text.contains(needle), "missing {needle}\n--- written run tag:\n{}", &text[at..(at + 300).min(text.len())]);
+        }
     }
 
     // Gated: set TIMSIM_DIA_DB to a no-IM DIA synthetic_data.db (e.g. an Orbitrap/SCIEX
