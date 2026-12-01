@@ -14,7 +14,8 @@ use std::path::Path;
 
 use mzdata::io::MzMLWriter;
 use mzdata::meta::{
-    custom_software_name, DataProcessing, InstrumentConfiguration, ProcessingMethod, Software, SourceFile,
+    custom_software_name, Component, ComponentType, DataProcessing, InstrumentConfiguration, ProcessingMethod,
+    Software, SourceFile,
 };
 use mzdata::params::{ControlledVocabulary, Param};
 use mzdata::meta::DissociationMethodTerm;
@@ -84,6 +85,21 @@ pub fn init_mzml_metadata<W: std::io::Write>(writer: &mut MzMLWriter<W>, n_spect
     ic.params.push(ms.param(1000031, "instrument model"));
     ic.params.push(Param::new_key_value("simulated data", "timsim"));
     ic.software_reference = SOFTWARE_ID.to_string();
+    // A componentList is optional, but mzdata always writes one, and when present the schema requires
+    // a source, an analyzer and a detector. The simulation does not model specific hardware, so each
+    // is the generic PSI-MS parent term (ionization type / mass analyzer type / detector type) rather
+    // than a claim about a real instrument.
+    for (order, kind, acc, name) in [
+        (1u8, ComponentType::IonSource, 1000008u32, "ionization type"),
+        (2, ComponentType::Analyzer, 1000443, "mass analyzer type"),
+        (3, ComponentType::Detector, 1000026, "detector type"),
+    ] {
+        let mut c = Component::default();
+        c.component_type = kind;
+        c.order = order;
+        c.params.push(ms.param(acc, name));
+        ic.components.push(c);
+    }
     writer.instrument_configurations_mut().insert(0, ic);
 
     let mut method = ProcessingMethod::default();
@@ -441,6 +457,7 @@ mod tests {
             r#"<softwareList count="1">"#,
             r#"<software id="timsim""#,
             r#"<instrumentConfiguration id="IC1""#,
+            r#"<componentList count="3">"#,
             r#"<dataProcessing id="timsim_render">"#,
             r#"<sourceFile id="timsim_simulation""#,
             // The run id itself needs mzdata's fix (MS-Simulation/mzdata fix/empty-precursor-list); crates.io
